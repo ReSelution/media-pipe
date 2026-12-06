@@ -3,6 +3,12 @@
 Media keys, the KDE media widget and other MPRIS clients for the Windows version
 of **Amazon Music** running in [Bottles](https://usebottles.com) (flatpak).
 
+> media-pipe is an independent project. It is not affiliated with, endorsed or
+> sponsored by Amazon. "Amazon Music" is a trademark of Amazon.com, Inc. or its
+> affiliates and is used here only to say which application this works with.
+> This repository contains no Amazon code or files: `install.sh` downloads the
+> official installer from Amazon onto your machine.
+
 Amazon Music reports playback through the Windows *System Media Transport
 Controls* (SMTC), which Wine only stubs. media-pipe replaces that DLL inside the
 bottle and bridges it to MPRIS on the Linux session bus:
@@ -125,3 +131,16 @@ rm ~/.local/bin/media-pipe \
 - The CDP reader depends on the app's internal Vuex store layout (measured on
   Amazon Music 9.5.2.2478). A future app version may change it; the daemon then
   falls back to the SMTC data.
+
+## Acknowledgements
+
+The CDP approach is based on the findings of
+[Amazon-Music-SMTC-Bridge](https://github.com/Fuku856/Amazon-Music-SMTC-Bridge)
+by Fuku856: that Amazon Music's player state can be read from its Vuex store
+over the Chrome DevTools Protocol, that only `Runtime.evaluate` may be used
+(enabling CDP domains leaves the app stuck on its splash screen), and that the
+page must have finished routing before attaching.
+
+## License
+
+[MIT](LICENSE)
