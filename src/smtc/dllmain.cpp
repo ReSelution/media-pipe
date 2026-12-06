@@ -5,8 +5,12 @@
 // setters, PlaybackStatus, ButtonPressed, DisplayUpdater (Type, MusicProperties,
 // Update) and MusicProperties (Title, Artist). Everything else returns E_NOTIMPL.
 //
-// Stage 1: log only, into %TEMP%\media-pipe-smtc.log.
+// Everything is logged into %TEMP%\media-pipe-smtc.log and forwarded to the
+// Linux daemon over TCP (see IpcClient below for the line protocol).
 
+// winsock2.h must come before windows.h, which otherwise pulls in the old winsock.h.
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <roapi.h>
 #include <activation.h>
@@ -16,10 +20,14 @@
 #include <windows.media.h>
 #include <SystemMediaTransportControlsInterop.h>
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
+#include <deque>
 #include <map>
 #include <string>
+#include <vector>
 
 using namespace Microsoft::WRL;
 using namespace ABI::Windows::Media;
@@ -110,6 +118,260 @@ const char* status_name(MediaPlaybackStatus s)
     }
     return "?";
 }
+
+// ---------------------------------------------------------------------------
+// Connection to the Linux daemon
+//
+// The daemon listens on 127.0.0.1:47821 (MEDIA_PIPE_PORT overrides it); this DLL
+// connects and reconnects whenever the connection is lost. One line per message,
+// fields separated by tabs; "\", tab, CR and LF inside fields are escaped as
+// \\ \t \r \n.
+//   DLL -> daemon:  hello<TAB>smtc<TAB><pid>
+//                   status<TAB><Closed|Changing|Stopped|Playing|Paused>
+//                   enabled<TAB><play><TAB><pause><TAB><stop><TAB><previous><TAB><next>   (0/1)
+//                   update<TAB><type><TAB><title><TAB><artist><TAB><album artist>
+//   daemon -> DLL:  button<TAB><play|pause|stop|next|previous>
+// After each (re)connect the last line of each kind is sent again, so a restarted
+// daemon gets the current state without waiting for the app to change something.
+// App threads never touch the socket: they only queue lines for the IPC thread.
+
+std::string escape_field(const std::string& in)
+{
+    std::string out;
+    out.reserve(in.size());
+    for (char c : in) {
+        switch (c) {
+        case '\\': out += "\\\\"; break;
+        case '\t': out += "\\t"; break;
+        case '\r': out += "\\r"; break;
+        case '\n': out += "\\n"; break;
+        default: out += c;
+        }
+    }
+    return out;
+}
+
+// Defined after MediaControls, which it needs.
+void dispatch_button(SystemMediaTransportControlsButton button);
+
+class IpcClient {
+public:
+    // Starts the IPC thread once. Not called from DllMain: creating threads and
+    // initialising Winsock under the loader lock can deadlock.
+    void start()
+    {
+        InitOnceExecuteOnce(&m_once, &IpcClient::start_once, this, nullptr);
+    }
+
+    // kind is the message name; the newest line of each kind is resent on reconnect.
+    void post(const char* kind, std::string line)
+    {
+        AcquireSRWLockExclusive(&m_lock);
+        m_last[kind] = line;
+        m_queue.push_back(std::move(line));
+        HANDLE wake = m_wake;
+        ReleaseSRWLockExclusive(&m_lock);
+        if (wake)
+            SetEvent(wake);
+    }
+
+private:
+    static BOOL CALLBACK start_once(PINIT_ONCE, void* self, void**)
+    {
+        auto* ipc = static_cast<IpcClient*>(self);
+        HANDLE wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        AcquireSRWLockExclusive(&ipc->m_lock);
+        ipc->m_wake = wake;
+        ReleaseSRWLockExclusive(&ipc->m_lock);
+        HANDLE thread = CreateThread(nullptr, 0, &IpcClient::thread_main, ipc, 0, nullptr);
+        if (thread)
+            CloseHandle(thread);
+        else
+            log("ipc: CreateThread failed %lu", GetLastError());
+        return TRUE;
+    }
+
+    static DWORD WINAPI thread_main(void* self)
+    {
+        static_cast<IpcClient*>(self)->run();
+        return 0;
+    }
+
+    static unsigned short port()
+    {
+        char buf[16];
+        DWORD n = GetEnvironmentVariableA("MEDIA_PIPE_PORT", buf, sizeof buf);
+        if (n > 0 && n < sizeof buf) {
+            long value = std::strtol(buf, nullptr, 10);
+            if (value > 0 && value < 65536)
+                return static_cast<unsigned short>(value);
+        }
+        return 47821;
+    }
+
+    // Blocking or non-blocking socket; WSAEWOULDBLOCK is retried briefly. Local
+    // messages are small, so the send buffer filling up means the daemon hangs.
+    static bool send_all(SOCKET s, const std::string& data)
+    {
+        size_t sent = 0;
+        int retries = 0;
+        while (sent < data.size()) {
+            int n = send(s, data.data() + sent, static_cast<int>(data.size() - sent), 0);
+            if (n > 0) {
+                sent += static_cast<size_t>(n);
+                continue;
+            }
+            if (WSAGetLastError() == WSAEWOULDBLOCK && ++retries < 200) {
+                Sleep(10);
+                continue;
+            }
+            return false;
+        }
+        return true;
+    }
+
+    void handle_line(const std::string& line)
+    {
+        static const struct {
+            const char* name;
+            SystemMediaTransportControlsButton button;
+        } buttons[] = {
+            {"play", SystemMediaTransportControlsButton_Play},
+            {"pause", SystemMediaTransportControlsButton_Pause},
+            {"stop", SystemMediaTransportControlsButton_Stop},
+            {"next", SystemMediaTransportControlsButton_Next},
+            {"previous", SystemMediaTransportControlsButton_Previous},
+        };
+        if (line.rfind("button\t", 0) == 0) {
+            std::string name = line.substr(7);
+            for (const auto& b : buttons) {
+                if (name == b.name) {
+                    log("ipc: button %s", b.name);
+                    dispatch_button(b.button);
+                    return;
+                }
+            }
+        }
+        log("ipc: ignored line \"%s\"", line.c_str());
+    }
+
+    // Returns when the connection is lost.
+    void serve(SOCKET s)
+    {
+        // Snapshot first, while the socket is still blocking. Queued lines are
+        // dropped: the snapshot already holds the newest value of every kind.
+        std::string snapshot = "hello\tsmtc\t" + std::to_string(GetCurrentProcessId()) + "\n";
+        AcquireSRWLockExclusive(&m_lock);
+        m_queue.clear();
+        for (const char* kind : {"enabled", "status", "update"}) {
+            auto it = m_last.find(kind);
+            if (it != m_last.end())
+                snapshot += it->second;
+        }
+        ReleaseSRWLockExclusive(&m_lock);
+        if (!send_all(s, snapshot))
+            return;
+
+        WSAEVENT net = WSACreateEvent();
+        WSAEventSelect(s, net, FD_READ | FD_CLOSE);
+        std::string in;
+        for (bool alive = true; alive;) {
+            HANDLE events[2] = {net, m_wake};
+            DWORD which = WaitForMultipleObjects(2, events, FALSE, INFINITE);
+            if (which == WAIT_OBJECT_0) {
+                WSANETWORKEVENTS ne{};
+                WSAEnumNetworkEvents(s, net, &ne);
+                if (ne.lNetworkEvents & FD_READ) {
+                    char buf[4096];
+                    int n = recv(s, buf, sizeof buf, 0);
+                    if (n > 0) {
+                        in.append(buf, static_cast<size_t>(n));
+                        size_t eol;
+                        while ((eol = in.find('\n')) != std::string::npos) {
+                            std::string line = in.substr(0, eol);
+                            in.erase(0, eol + 1);
+                            if (!line.empty() && line.back() == '\r')
+                                line.pop_back();
+                            if (!line.empty())
+                                handle_line(line);
+                        }
+                    } else if (n == 0 || WSAGetLastError() != WSAEWOULDBLOCK) {
+                        alive = false;
+                    }
+                }
+                if (ne.lNetworkEvents & FD_CLOSE)
+                    alive = false;
+            } else if (which == WAIT_OBJECT_0 + 1) {
+                std::deque<std::string> pending;
+                AcquireSRWLockExclusive(&m_lock);
+                pending.swap(m_queue);
+                ReleaseSRWLockExclusive(&m_lock);
+                std::string out;
+                for (const std::string& line : pending)
+                    out += line;
+                if (!out.empty() && !send_all(s, out))
+                    alive = false;
+            } else {
+                log("ipc: wait failed %lu", GetLastError());
+                alive = false;
+            }
+        }
+        WSAEventSelect(s, net, 0);
+        WSACloseEvent(net);
+    }
+
+    void run()
+    {
+        WSADATA wsa;
+        if (int err = WSAStartup(MAKEWORD(2, 2), &wsa); err != 0) {
+            log("ipc: WSAStartup failed %d", err);
+            return;
+        }
+        const unsigned short p = port();
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(p);
+        inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+
+        DWORD backoff = 500;
+        bool reported = false;
+        for (;;) {
+            SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (s == INVALID_SOCKET) {
+                log("ipc: socket failed %d", WSAGetLastError());
+                Sleep(5000);
+                continue;
+            }
+            if (connect(s, reinterpret_cast<const sockaddr*>(&addr), sizeof addr) != 0) {
+                // Only the first failure is logged; the daemon may simply not run.
+                if (!reported)
+                    log("ipc: cannot connect to 127.0.0.1:%u (%d), retrying", p, WSAGetLastError());
+                reported = true;
+                closesocket(s);
+                Sleep(backoff);
+                backoff = std::min<DWORD>(backoff * 2, 5000);
+                continue;
+            }
+            BOOL nodelay = TRUE;
+            setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof nodelay);
+            log("ipc: connected to 127.0.0.1:%u", p);
+            backoff = 500;
+            reported = false;
+            serve(s);
+            closesocket(s);
+            log("ipc: disconnected");
+        }
+    }
+
+    INIT_ONCE m_once = INIT_ONCE_STATIC_INIT;
+    SRWLOCK m_lock = SRWLOCK_INIT;
+    HANDLE m_wake = nullptr;
+    std::deque<std::string> m_queue;
+    std::map<std::string, std::string> m_last;
+};
+
+// Leaked like g_controls: the IPC thread runs until the process exits.
+IpcClient* const g_ipc = new IpcClient();
 
 // ---------------------------------------------------------------------------
 // Windows.Media.MusicDisplayProperties
@@ -220,10 +482,13 @@ public:
     }
     IFACEMETHODIMP Update() override
     {
-        // TODO: send the snapshot to the Linux daemon instead of only logging it.
+        std::string title = to_utf8(m_music->title());
+        std::string artist = to_utf8(m_music->artist());
+        std::string album_artist = to_utf8(m_music->album_artist());
         log("DisplayUpdater::Update type=%d title=\"%s\" artist=\"%s\" album_artist=\"%s\"",
-            static_cast<int>(m_type), to_utf8(m_music->title()).c_str(), to_utf8(m_music->artist()).c_str(),
-            to_utf8(m_music->album_artist()).c_str());
+            static_cast<int>(m_type), title.c_str(), artist.c_str(), album_artist.c_str());
+        g_ipc->post("update", "update\t" + std::to_string(static_cast<int>(m_type)) + "\t" + escape_field(title) +
+                                  "\t" + escape_field(artist) + "\t" + escape_field(album_artist) + "\n");
         return S_OK;
     }
 
@@ -274,6 +539,7 @@ using PropertyChangedHandler =
     {                                                                                                          \
         log("SMTC::put_" #Name " %d", static_cast<int>(value));                                               \
         member = value;                                                                                        \
+        post_enabled();                                                                                        \
         return S_OK;                                                                                           \
     }
 
@@ -294,9 +560,9 @@ public:
     }
     IFACEMETHODIMP put_PlaybackStatus(MediaPlaybackStatus value) override
     {
-        // TODO: send the status change to the Linux daemon.
         log("SMTC::put_PlaybackStatus %s", status_name(value));
         m_status = value;
+        g_ipc->post("status", std::string("status\t") + status_name(value) + "\n");
         return S_OK;
     }
     IFACEMETHODIMP get_DisplayUpdater(ISystemMediaTransportControlsDisplayUpdater** value) override
@@ -344,7 +610,7 @@ public:
         return m_property_changed.Remove(token);
     }
 
-    // Will be called from the IPC thread once the daemon forwards MPRIS commands.
+    // Called from the IPC thread when the daemon forwards an MPRIS command.
     HRESULT raise_button(SystemMediaTransportControlsButton button)
     {
         ComPtr<ButtonPressedEventArgs> args;
@@ -357,6 +623,18 @@ public:
     }
 
 private:
+    void post_enabled()
+    {
+        // IsEnabled=false disables the whole control, like Windows does.
+        auto on = [this](boolean b) { return (m_enabled && b) ? '1' : '0'; };
+        std::string line = "enabled";
+        for (boolean b : {m_play, m_pause, m_stop, m_previous, m_next}) {
+            line += '\t';
+            line += on(b);
+        }
+        g_ipc->post("enabled", line + "\n");
+    }
+
     HWND m_window = nullptr;
     MediaPlaybackStatus m_status = MediaPlaybackStatus_Closed;
     ComPtr<DisplayUpdater> m_updater;
@@ -379,6 +657,19 @@ private:
 // releasing COM objects from static destructors at process exit.
 SRWLOCK g_controls_lock = SRWLOCK_INIT;
 auto* g_controls = new std::map<HWND, ComPtr<MediaControls>>();
+
+void dispatch_button(SystemMediaTransportControlsButton button)
+{
+    // Copy under the lock, raise outside it: the app's handler may call back into
+    // GetForWindow, which takes the same lock.
+    std::vector<ComPtr<MediaControls>> targets;
+    AcquireSRWLockShared(&g_controls_lock);
+    for (const auto& [window, controls] : *g_controls)
+        targets.push_back(controls);
+    ReleaseSRWLockShared(&g_controls_lock);
+    for (const auto& controls : targets)
+        controls->raise_button(button);
+}
 
 // ActivationFactory<> provides IActivationFactory plus extra (here classic COM) interfaces.
 class Factory : public ActivationFactory<ISystemMediaTransportControlsInterop> {
@@ -411,6 +702,8 @@ public:
 
         if (SUCCEEDED(hr))
             hr = instance.CopyTo(riid, control);
+        if (created)
+            g_ipc->start();
         log("Factory::GetForWindow hwnd=%p %s hr=0x%08lx", static_cast<void*>(window),
             created ? "created" : "reused", hr);
         return hr;
