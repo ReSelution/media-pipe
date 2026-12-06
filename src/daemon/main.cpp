@@ -5,9 +5,18 @@
 // org.mpris.MediaPlayer2.amazonmusic on the session bus. MPRIS commands go back
 // to the DLL as "button" lines.
 //
+// Sources: SMTC (through the DLL) is reliable for playback status, buttons and the
+// fact that something changed, but its title/artist are often empty or swapped
+// (measured: about 4 of 13 updates correct). When the app runs with
+// --remote-debugging-port, every SMTC change triggers one CDP read of the app's
+// player store, which supplies the metadata, cover URL, length and position.
+// Without CDP the SMTC values are published as they are.
+//
 // One thread, one poll() loop over the listening socket, the client sockets, the
-// D-Bus connection and a signalfd; no locks.
+// CDP websocket, the D-Bus connection and a signalfd; no locks.
 
+#include "cdp.hpp"
+#include "log.hpp"
 #include "mpris-adaptor.h"
 
 #include <sdbus-c++/sdbus-c++.h>
@@ -21,38 +30,32 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#include <array>
+#include <algorithm>
 #include <cerrno>
-#include <cstdarg>
-#include <cstdio>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
-#include <ctime>
 #include <functional>
 #include <map>
-#include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace {
 
+using Clock = std::chrono::steady_clock;
+
 constexpr const char* kBusName = "org.mpris.MediaPlayer2.amazonmusic";
 constexpr const char* kObjectPath = "/org/mpris/MediaPlayer2";
 constexpr unsigned short kDefaultPort = 47821;
 
-void log(const char* fmt, ...)
-{
-    timespec ts{};
-    clock_gettime(CLOCK_REALTIME, &ts);
-    tm local{};
-    localtime_r(&ts.tv_sec, &local);
-    std::fprintf(stderr, "%02d:%02d:%02d.%03ld ", local.tm_hour, local.tm_min, local.tm_sec, ts.tv_nsec / 1000000);
-    va_list args;
-    va_start(args, fmt);
-    std::vfprintf(stderr, fmt, args);
-    va_end(args);
-    std::fputc('\n', stderr);
-}
+// After an SMTC update the store may still show the previous track. Measured
+// reaction of SMTC to a button: ~100 ms; the store timing is not measured yet.
+constexpr std::chrono::milliseconds kSameTrackRetry{300};
+constexpr std::chrono::milliseconds kUnreachableRetry{1000};
+constexpr int kMaxRetries = 3;
+// A position jump larger than this (store vs. extrapolated) is reported as Seeked.
+constexpr int64_t kSeekThresholdMs = 2000;
 
 // Inverse of escape_field() in the DLL: \\ \t \r \n.
 std::string unescape_field(const std::string& in)
@@ -87,8 +90,28 @@ std::vector<std::string> split_tabs(const std::string& line)
     }
 }
 
+// Object path elements allow only [A-Za-z0-9_]. ASINs are alphanumeric.
+bool valid_path_element(const std::string& s)
+{
+    return !s.empty() && std::all_of(s.begin(), s.end(), [](char c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+    });
+}
+
 // ---------------------------------------------------------------------------
-// Player state as reported by the SMTC DLL
+// Player state as published over MPRIS
+
+struct Metadata {
+    std::string title;
+    std::string artist;
+    std::string album;
+    std::string album_artist;
+    std::string art_url;
+    std::string asin;
+    std::optional<int64_t> length_ms;
+
+    bool operator==(const Metadata&) const = default;
+};
 
 struct PlayerState {
     std::string status = "Stopped"; // MPRIS spelling: Playing, Paused, Stopped
@@ -97,10 +120,24 @@ struct PlayerState {
     bool can_stop = false;
     bool can_previous = false;
     bool can_next = false;
-    std::string title;
-    std::string artist;
-    std::string album_artist;
-    unsigned track_number = 0; // bumped when title/artist change, used for mpris:trackid
+    Metadata meta;
+    unsigned track_number = 0; // trackid when there is no ASIN (SMTC-only)
+
+    // Position as last read from the store, and when; extrapolated while playing.
+    std::optional<int64_t> position_ms;
+    Clock::time_point position_at{};
+
+    int64_t current_position_ms(Clock::time_point now) const
+    {
+        if (!position_ms)
+            return 0;
+        int64_t ms = *position_ms;
+        if (status == "Playing")
+            ms += std::chrono::duration_cast<std::chrono::milliseconds>(now - position_at).count();
+        if (meta.length_ms)
+            ms = std::min(ms, *meta.length_ms);
+        return std::max<int64_t>(ms, 0);
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -126,6 +163,8 @@ public:
         emitPropertiesChangedSignal(org::mpris::MediaPlayer2::Player_adaptor::INTERFACE_NAME, names);
     }
 
+    using Player_adaptor::emitSeeked;
+
 private:
     // org.mpris.MediaPlayer2
     void Raise() override {}
@@ -150,7 +189,8 @@ private:
         else
             Play();
     }
-    // TODO: Seek/SetPosition need the CDP connection; SMTC carries no timeline.
+    // TODO: seeking would need a write into the app's store (model.seekToPosition
+    // exists but its use is not measured); CanSeek stays false until then.
     void Seek(const int64_t&) override {}
     void SetPosition(const sdbus::ObjectPath&, const int64_t&) override {}
     void OpenUri(const std::string&) override {}
@@ -160,20 +200,28 @@ private:
     void Rate(const double&) override {}
     std::map<std::string, sdbus::Variant> Metadata() override
     {
-        std::map<std::string, sdbus::Variant> meta;
-        meta["mpris:trackid"] = sdbus::Variant{
-            sdbus::ObjectPath{"/org/mpris/MediaPlayer2/track/" + std::to_string(m_state.track_number)}};
-        if (!m_state.title.empty())
-            meta["xesam:title"] = sdbus::Variant{m_state.title};
-        if (!m_state.artist.empty())
-            meta["xesam:artist"] = sdbus::Variant{std::vector<std::string>{m_state.artist}};
-        if (!m_state.album_artist.empty())
-            meta["xesam:albumArtist"] = sdbus::Variant{std::vector<std::string>{m_state.album_artist}};
-        return meta;
+        const auto& m = m_state.meta;
+        std::map<std::string, sdbus::Variant> out;
+        std::string id = valid_path_element(m.asin) ? m.asin : std::to_string(m_state.track_number);
+        out["mpris:trackid"] = sdbus::Variant{sdbus::ObjectPath{"/org/mpris/MediaPlayer2/track/" + id}};
+        if (!m.title.empty())
+            out["xesam:title"] = sdbus::Variant{m.title};
+        if (!m.artist.empty())
+            out["xesam:artist"] = sdbus::Variant{std::vector<std::string>{m.artist}};
+        if (!m.album_artist.empty())
+            out["xesam:albumArtist"] = sdbus::Variant{std::vector<std::string>{m.album_artist}};
+        if (!m.album.empty())
+            out["xesam:album"] = sdbus::Variant{m.album};
+        if (!m.art_url.empty())
+            out["mpris:artUrl"] = sdbus::Variant{m.art_url};
+        if (m.length_ms && *m.length_ms > 0)
+            out["mpris:length"] = sdbus::Variant{static_cast<int64_t>(*m.length_ms * 1000)};
+        return out;
     }
     double Volume() override { return 1.0; }
     void Volume(const double&) override {}
-    int64_t Position() override { return 0; }
+    // MPRIS clients read Position on demand and extrapolate with Rate themselves.
+    int64_t Position() override { return m_state.current_position_ms(Clock::now()) * 1000; }
     double MinimumRate() override { return 1.0; }
     double MaximumRate() override { return 1.0; }
     bool CanGoNext() override { return m_state.can_next; }
@@ -209,12 +257,16 @@ struct Client {
 
 class Daemon {
 public:
-    Daemon(sdbus::IConnection& bus, int listen_fd, int signal_fd)
+    Daemon(sdbus::IConnection& bus, int listen_fd, int signal_fd, unsigned short default_cdp_port)
         : m_bus(bus),
           m_listen_fd(listen_fd),
           m_signal_fd(signal_fd),
-          m_mpris(bus, m_state, [this](const char* button) { send_button(button); })
+          m_default_cdp_port(default_cdp_port),
+          m_mpris(bus, m_state, [this](const char* button) { send_button(button); }),
+          m_cdp([this](std::optional<CdpSnapshot> s) { on_snapshot(std::move(s)); },
+                [this](int64_t position_ms) { on_seek(position_ms); })
     {
+        m_cdp.set_port(m_default_cdp_port);
     }
 
     void run()
@@ -226,11 +278,19 @@ public:
             fds.push_back({m_signal_fd, POLLIN, 0});
             fds.push_back({bus.fd, bus.events, 0});
             fds.push_back({bus.eventFd, POLLIN, 0});
+            fds.push_back({m_cdp.fd(), POLLIN, 0}); // fd -1 is ignored by poll()
             const size_t first_client = fds.size();
             for (const Client& c : m_clients)
                 fds.push_back({c.fd, static_cast<short>(POLLIN | (c.out.empty() ? 0 : POLLOUT)), 0});
 
-            if (poll(fds.data(), fds.size(), bus.getPollTimeout()) < 0) {
+            int timeout = bus.getPollTimeout();
+            if (m_retry_at) {
+                auto left = std::chrono::ceil<std::chrono::milliseconds>(*m_retry_at - Clock::now()).count();
+                int retry_ms = static_cast<int>(std::max<int64_t>(left, 0));
+                timeout = timeout < 0 ? retry_ms : std::min(timeout, retry_ms);
+            }
+
+            if (poll(fds.data(), fds.size(), timeout) < 0) {
                 if (errno == EINTR)
                     continue;
                 log("poll: %s", std::strerror(errno));
@@ -245,6 +305,12 @@ public:
             }
             // Process the bus even without revents: sd-bus timeouts are handled there too.
             while (m_bus.processPendingEvent()) {
+            }
+            if (fds[4].fd >= 0 && (fds[4].revents & (POLLIN | POLLHUP | POLLERR)))
+                m_cdp.on_readable();
+            if (m_retry_at && Clock::now() >= *m_retry_at) {
+                m_retry_at.reset();
+                start_read();
             }
 
             // Walk clients back to front so closing one does not shift the others.
@@ -266,6 +332,8 @@ public:
     }
 
 private:
+    // ---- client sockets ---------------------------------------------------
+
     void accept_client()
     {
         sockaddr_in peer{};
@@ -328,12 +396,18 @@ private:
         m_clients.erase(m_clients.begin() + static_cast<long>(index));
         if (was_smtc) {
             m_smtc_fd = -1;
+            m_cdp.disconnect();
+            m_cdp.set_port(m_default_cdp_port);
+            m_retry_at.reset();
+            m_smtc_pending.reset();
             const unsigned next_track = m_state.track_number + 1;
             m_state = PlayerState{};
             m_state.track_number = next_track;
             release_name();
         }
     }
+
+    // ---- protocol -----------------------------------------------------------
 
     void handle_line(Client& c, const std::string& line)
     {
@@ -356,15 +430,11 @@ private:
             return;
         }
 
-        if (cmd == "status" && f.size() >= 2) {
-            const std::string& s = f[1];
-            // Changing is transient (between tracks); keep the previous status for it.
-            std::string mpris = s == "Playing" ? "Playing" : s == "Paused" ? "Paused" : s == "Changing" ? m_state.status : "Stopped";
-            log("status %s -> %s", s.c_str(), mpris.c_str());
-            if (mpris != m_state.status) {
-                m_state.status = mpris;
-                m_mpris.player_changed({sdbus::PropertyName{"PlaybackStatus"}});
-            }
+        if (cmd == "cdp" && f.size() >= 2) {
+            long port = std::strtol(f[1].c_str(), nullptr, 10);
+            m_cdp.set_port(port > 0 && port < 65536 ? static_cast<unsigned short>(port) : 0);
+        } else if (cmd == "status" && f.size() >= 2) {
+            handle_status(f[1]);
         } else if (cmd == "enabled" && f.size() >= 6) {
             m_state.can_play = f[1] == "1";
             m_state.can_pause = f[2] == "1";
@@ -374,20 +444,139 @@ private:
             m_mpris.player_changed({sdbus::PropertyName{"CanPlay"}, sdbus::PropertyName{"CanPause"},
                                     sdbus::PropertyName{"CanGoPrevious"}, sdbus::PropertyName{"CanGoNext"}});
         } else if (cmd == "update" && f.size() >= 5) {
-            // TODO: SMTC often leaves title or artist empty (measured). Merge with the
-            // CDP store and the toast data once those sources exist; for now the
-            // update is taken as is.
-            if (f[2] != m_state.title || f[3] != m_state.artist)
-                ++m_state.track_number;
-            m_state.title = f[2];
-            m_state.artist = f[3];
-            m_state.album_artist = f[4];
-            log("update title=\"%s\" artist=\"%s\"", m_state.title.c_str(), m_state.artist.c_str());
-            m_mpris.player_changed({sdbus::PropertyName{"Metadata"}});
+            log("smtc update title=\"%s\" artist=\"%s\"", f[2].c_str(), f[3].c_str());
+            Metadata smtc;
+            smtc.title = f[2];
+            smtc.artist = f[3];
+            smtc.album_artist = f[4];
+            m_smtc_pending = smtc;
+            m_read_reason = ReadReason::Update;
+            m_retries_left = kMaxRetries;
+            m_asin_before_update = m_state.meta.asin;
+            start_read();
         } else {
             log("client %d: unknown line \"%s\"", c.fd, line.c_str());
         }
     }
+
+    void handle_status(const std::string& s)
+    {
+        // Changing is transient (between tracks); keep the previous status for it.
+        std::string next = s == "Playing" ? "Playing" : s == "Paused" ? "Paused" : s == "Changing" ? m_state.status : "Stopped";
+        log("status %s -> %s", s.c_str(), next.c_str());
+        if (next == m_state.status)
+            return;
+
+        // Freeze or restart the extrapolated position at the transition.
+        const auto now = Clock::now();
+        if (m_state.position_ms)
+            m_state.position_ms = m_state.current_position_ms(now);
+        m_state.position_at = now;
+        m_state.status = next;
+        m_mpris.player_changed({sdbus::PropertyName{"PlaybackStatus"}});
+
+        // Resync the position. Not on "Stopped": at startup the page is not routed
+        // yet, and attaching that early keeps the app on its splash screen.
+        if (next != "Stopped" && m_read_reason == ReadReason::None) {
+            m_read_reason = ReadReason::Status;
+            m_retries_left = 1;
+            start_read();
+        }
+    }
+
+    // ---- CDP ------------------------------------------------------------------
+
+    enum class ReadReason { None, Update, Status };
+
+    void start_read()
+    {
+        if (m_cdp.port() == 0) {
+            finish_without_cdp();
+            return;
+        }
+        if (m_cdp.request_snapshot())
+            return; // reply comes through on_snapshot()
+        if (m_retries_left-- > 0) {
+            m_retry_at = Clock::now() + kUnreachableRetry;
+            return;
+        }
+        finish_without_cdp();
+    }
+
+    void on_snapshot(std::optional<CdpSnapshot> snapshot)
+    {
+        if (!snapshot) {
+            if (m_retries_left-- > 0) {
+                m_retry_at = Clock::now() + kUnreachableRetry;
+                return;
+            }
+            finish_without_cdp();
+            return;
+        }
+
+        // The store may lag behind SMTC: same track as before the update, read again.
+        if (m_read_reason == ReadReason::Update && !snapshot->asin.empty() && snapshot->asin == m_asin_before_update &&
+            m_retries_left-- > 0) {
+            m_retry_at = Clock::now() + kSameTrackRetry;
+            return;
+        }
+
+        Metadata meta;
+        meta.title = snapshot->title;
+        meta.artist = snapshot->artist;
+        meta.album = snapshot->album;
+        meta.art_url = snapshot->art_url;
+        meta.asin = snapshot->asin;
+        meta.length_ms = snapshot->duration_ms;
+        log("cdp: %s \"%s\" / \"%s\" / \"%s\" pos %lld of %lld ms", snapshot->state.c_str(), meta.title.c_str(),
+            meta.artist.c_str(), meta.album.c_str(), static_cast<long long>(snapshot->position_ms.value_or(-1)),
+            static_cast<long long>(meta.length_ms.value_or(-1)));
+
+        const auto now = Clock::now();
+        const bool same_track = meta.asin == m_state.meta.asin;
+        if (snapshot->position_ms) {
+            const int64_t expected = m_state.current_position_ms(now);
+            m_state.position_ms = *snapshot->position_ms;
+            m_state.position_at = now;
+            if (same_track && std::llabs(expected - *snapshot->position_ms) > kSeekThresholdMs)
+                m_mpris.emitSeeked(*snapshot->position_ms * 1000);
+        }
+        publish_metadata(meta);
+        m_smtc_pending.reset();
+        m_read_reason = ReadReason::None;
+    }
+
+    // A seek inside the app, reported by the pending CDP seek wait.
+    void on_seek(int64_t position_ms)
+    {
+        log("cdp: seek to %lld ms", static_cast<long long>(position_ms));
+        m_state.position_ms = position_ms;
+        m_state.position_at = Clock::now();
+        m_mpris.emitSeeked(position_ms * 1000);
+    }
+
+    // CDP off or unreachable: publish what SMTC said, if an update is waiting.
+    void finish_without_cdp()
+    {
+        if (m_smtc_pending) {
+            ++m_state.track_number;
+            publish_metadata(*m_smtc_pending);
+            m_smtc_pending.reset();
+        }
+        m_read_reason = ReadReason::None;
+    }
+
+    void publish_metadata(const Metadata& meta)
+    {
+        if (meta == m_state.meta)
+            return;
+        if (meta.asin.empty() || meta.asin != m_state.meta.asin)
+            m_state.position_ms = meta.asin.empty() ? std::nullopt : m_state.position_ms;
+        m_state.meta = meta;
+        m_mpris.player_changed({sdbus::PropertyName{"Metadata"}});
+    }
+
+    // ---- buttons / bus name ---------------------------------------------------
 
     void send_button(const char* button)
     {
@@ -431,23 +620,31 @@ private:
     sdbus::IConnection& m_bus;
     int m_listen_fd;
     int m_signal_fd;
+    unsigned short m_default_cdp_port;
     PlayerState m_state;
     Mpris m_mpris;
+    CdpClient m_cdp;
     std::vector<Client> m_clients;
     int m_smtc_fd = -1;
     bool m_has_name = false;
     bool m_quit = false;
+
+    std::optional<Metadata> m_smtc_pending; // SMTC update not yet published
+    ReadReason m_read_reason = ReadReason::None;
+    int m_retries_left = 0;
+    std::string m_asin_before_update;
+    std::optional<Clock::time_point> m_retry_at;
 };
 
-unsigned short port_from_env()
+unsigned short port_from_env(const char* name, unsigned short fallback)
 {
-    if (const char* env = std::getenv("MEDIA_PIPE_PORT")) {
+    if (const char* env = std::getenv(name)) {
         long value = std::strtol(env, nullptr, 10);
-        if (value > 0 && value < 65536)
+        if (value >= 0 && value < 65536)
             return static_cast<unsigned short>(value);
-        log("MEDIA_PIPE_PORT=\"%s\" invalid, using %u", env, kDefaultPort);
+        log("%s=\"%s\" invalid, using %u", name, env, fallback);
     }
-    return kDefaultPort;
+    return fallback;
 }
 
 int open_listener(unsigned short port)
@@ -481,7 +678,10 @@ int main()
     sigprocmask(SIG_BLOCK, &signals, nullptr);
     int signal_fd = signalfd(-1, &signals, SFD_CLOEXEC);
 
-    const unsigned short port = port_from_env();
+    const unsigned short port = port_from_env("MEDIA_PIPE_PORT", kDefaultPort);
+    // Normally the DLL reports the app's --remote-debugging-port ("cdp" line); this
+    // is only a fallback for an app started without the DLL knowing the port.
+    const unsigned short cdp_port = port_from_env("MEDIA_PIPE_CDP_PORT", 0);
     int listen_fd = open_listener(port);
     if (listen_fd < 0) {
         log("cannot listen on 127.0.0.1:%u: %s", port, std::strerror(errno));
@@ -491,7 +691,7 @@ int main()
 
     try {
         auto bus = sdbus::createSessionBusConnection();
-        Daemon daemon(*bus, listen_fd, signal_fd);
+        Daemon daemon(*bus, listen_fd, signal_fd, cdp_port);
         daemon.run();
     } catch (const sdbus::Error& e) {
         log("%s: %s", e.getName().c_str(), e.getMessage().c_str());

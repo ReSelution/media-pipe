@@ -11,7 +11,8 @@ mpris_adaptor = custom_target(
 executable(
   'media-pipe-daemon',
   'main.cpp',
+  'cdp.cpp',
   mpris_adaptor,
-  dependencies: dependency('sdbus-c++', version: '>= 2.0'),
+  dependencies: [dependency('sdbus-c++', version: '>= 2.0'), dependency('nlohmann_json')],
   install: true,
 )
