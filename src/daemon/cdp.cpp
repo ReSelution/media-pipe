@@ -37,7 +37,12 @@ constexpr const char* kReaderScript = R"JS(
   function num(v) { return (typeof v === 'number' && isFinite(v)) ? v : null; }
   var p = s.state.player, m = p.model || {};
   var t = (m.currentPlayable && m.currentPlayable.track) || {};
+  // model.duration is in ms once the audio has loaded, but right after a track
+  // change it briefly holds seconds (measured: 192 then 191513, 232 then 232313).
+  // No real track is shorter than 3.6 s, so smaller values are taken as seconds.
   var duration = num(m.duration);
+  if (duration !== null && duration > 0 && duration < 3600) duration *= 1000;
+  // TODO: the unit of track.duration is unmeasured; this fallback assumes seconds.
   if (!duration && num(t.duration) !== null) duration = t.duration * 1000;
   return JSON.stringify({
     ready: true,
