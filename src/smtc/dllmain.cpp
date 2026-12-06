@@ -7,11 +7,15 @@
 //
 // Everything is logged into %TEMP%\media-pipe-smtc.log and forwarded to the
 // Linux daemon over TCP (see IpcClient below for the line protocol).
+//
+// When the app exits, this DLL also ends "Amazon Music Helper.exe", which would
+// otherwise keep running in the tray (see terminate_helpers()).
 
 // winsock2.h must come before windows.h, which otherwise pulls in the old winsock.h.
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <tlhelp32.h>
 #include <roapi.h>
 #include <activation.h>
 #include <winstring.h>
@@ -655,6 +659,10 @@ private:
 // metadata would end up on different instances. Intentionally leaked: the DLL stays
 // loaded for the process lifetime (DllCanUnloadNow returns S_FALSE), and this avoids
 // releasing COM objects from static destructors at process exit.
+// Set once this process has created an SMTC control, i.e. it is the app's main
+// process. Other processes that might load this DLL must not touch the helper.
+volatile LONG g_is_app = 0;
+
 SRWLOCK g_controls_lock = SRWLOCK_INIT;
 auto* g_controls = new std::map<HWND, ComPtr<MediaControls>>();
 
@@ -702,25 +710,65 @@ public:
 
         if (SUCCEEDED(hr))
             hr = instance.CopyTo(riid, control);
-        if (created)
+        if (created) {
+            InterlockedExchange(&g_is_app, 1);
             g_ipc->start();
+        }
         log("Factory::GetForWindow hwnd=%p %s hr=0x%08lx", static_cast<void*>(window),
             created ? "created" : "reused", hr);
         return hr;
     }
 };
 
+// ---------------------------------------------------------------------------
+// Helper cleanup
+
+// Ends every "Amazon Music Helper.exe" in this Wine session when the app exits.
+// The helper otherwise stays in the tray after the window is closed; with no
+// program left, the wineserver shuts the bottle down by itself and saves the
+// registry on the way. Measured on 2026-12-06: both silent app exits that day
+// happened while a helper from an earlier start was still running.
+// Runs from DLL_PROCESS_DETACH, so only kernel32 calls that take no loader lock.
+// A crashed or killed app never gets here; the helper then stays as before.
+void terminate_helpers()
+{
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        log("exit: process snapshot failed %lu", GetLastError());
+        return;
+    }
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof entry;
+    for (BOOL more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
+        if (_wcsicmp(entry.szExeFile, L"Amazon Music Helper.exe") != 0)
+            continue;
+        HANDLE process = OpenProcess(PROCESS_TERMINATE, FALSE, entry.th32ProcessID);
+        if (!process) {
+            log("exit: cannot open helper pid %lu (%lu)", entry.th32ProcessID, GetLastError());
+            continue;
+        }
+        BOOL ok = TerminateProcess(process, 0);
+        log("exit: terminated helper pid %lu ok=%d", entry.th32ProcessID, ok);
+        CloseHandle(process);
+    }
+    CloseHandle(snapshot);
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
 // Exports
 
-BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID)
+BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
 {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(instance);
         log_open();
         log("media-pipe windows.media.mediacontrol.dll loaded (pid %lu)", GetCurrentProcessId());
+    } else if (reason == DLL_PROCESS_DETACH && reserved != nullptr && g_is_app) {
+        // reserved != nullptr: the process is exiting (not a FreeLibrary).
+        log("app exiting (pid %lu)", GetCurrentProcessId());
+        terminate_helpers();
     }
     return TRUE;
 }
