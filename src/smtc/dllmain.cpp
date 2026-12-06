@@ -134,6 +134,7 @@ const char* status_name(MediaPlaybackStatus s)
 //                   status<TAB><Closed|Changing|Stopped|Playing|Paused>
 //                   enabled<TAB><play><TAB><pause><TAB><stop><TAB><previous><TAB><next>   (0/1)
 //                   update<TAB><type><TAB><title><TAB><artist><TAB><album artist>
+//                   cdp<TAB><port>   (only if the app runs with --remote-debugging-port=N)
 //   daemon -> DLL:  button<TAB><play|pause|stop|next|previous>
 // After each (re)connect the last line of each kind is sent again, so a restarted
 // daemon gets the current state without waiting for the app to change something.
@@ -153,6 +154,24 @@ std::string escape_field(const std::string& in)
         }
     }
     return out;
+}
+
+// Port of the app's DevTools server from "--remote-debugging-port=N" on its own
+// command line, 0 if absent or invalid. Chromium only accepts the "=" form.
+unsigned cdp_port_from_command_line()
+{
+    static constexpr wchar_t kFlag[] = L"--remote-debugging-port=";
+    const wchar_t* cmd = GetCommandLineW();
+    for (const wchar_t* p = cmd; (p = wcsstr(p, kFlag)) != nullptr; p += 1) {
+        // Must start an argument, not sit inside a path or another flag.
+        if (p != cmd && p[-1] != L' ' && p[-1] != L'\t' && p[-1] != L'"')
+            continue;
+        wchar_t* end = nullptr;
+        unsigned long port = wcstoul(p + wcslen(kFlag), &end, 10);
+        if (end != p + wcslen(kFlag) && port > 0 && port < 65536)
+            return static_cast<unsigned>(port);
+    }
+    return 0;
 }
 
 // Defined after MediaControls, which it needs.
@@ -265,6 +284,10 @@ private:
         // Snapshot first, while the socket is still blocking. Queued lines are
         // dropped: the snapshot already holds the newest value of every kind.
         std::string snapshot = "hello\tsmtc\t" + std::to_string(GetCurrentProcessId()) + "\n";
+        if (unsigned port = cdp_port_from_command_line()) {
+            log("ipc: app runs with DevTools port %u", port);
+            snapshot += "cdp\t" + std::to_string(port) + "\n";
+        }
         AcquireSRWLockExclusive(&m_lock);
         m_queue.clear();
         for (const char* kind : {"enabled", "status", "update"}) {
