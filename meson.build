@@ -15,6 +15,7 @@ endif
 
 if host_machine.system() == 'windows'
   subdir('src/smtc')
+  subdir('src/notifications')
 else
   subdir('src/daemon')
 endif
