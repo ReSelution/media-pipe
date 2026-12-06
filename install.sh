@@ -134,7 +134,6 @@ Exec="$BIN_DIR/media-pipe" -- flatpak run --command=bottles-cli $APP_ID run -b "
 Icon=$icon
 Categories=AudioVideo;Audio;Player;
 EOF
-# TODO: StartupWMClass for grouping the window with this entry; Wine's WM_CLASS is unmeasured.
 
 # KDE's menu reads a cache (ksycoca) that can lag behind a rewritten entry.
 command -v kbuildsycoca6 >/dev/null && kbuildsycoca6 >/dev/null 2>&1 || true
