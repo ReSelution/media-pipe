@@ -1,6 +1,0 @@
-; Undecorated names: on x86 the __stdcall exports would otherwise be _Name@N,
-; and combase looks them up by plain name.
-LIBRARY media-pipe-notifications
-EXPORTS
-    DllCanUnloadNow PRIVATE
-    DllGetActivationFactory PRIVATE
