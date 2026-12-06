@@ -14,6 +14,13 @@
 //
 // One thread, one poll() loop over the listening socket, the client sockets, the
 // CDP websocket, the D-Bus connection and a signalfd; no locks.
+//
+// Launcher mode, "media-pipe-daemon -- <command...>": the daemon picks a free
+// DevTools port, starts <command...> with "--remote-debugging-port=N" appended
+// and exits once the command has ended and the app's DLL is gone, so nothing
+// keeps running without the app. If another instance already listens, the
+// command is just exec'd unchanged (the app forwards a second start to its
+// running instance).
 
 #include "cdp.hpp"
 #include "log.hpp"
@@ -26,8 +33,11 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
+#include <spawn.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -56,6 +66,9 @@ constexpr std::chrono::milliseconds kUnreachableRetry{1000};
 constexpr int kMaxRetries = 3;
 // A position jump larger than this (store vs. extrapolated) is reported as Seeked.
 constexpr int64_t kSeekThresholdMs = 2000;
+// Launcher mode: how long to wait for the DLL after the command has ended
+// before giving up (e.g. the app failed to start, or the DLL is not installed).
+constexpr std::chrono::seconds kNoClientGrace{60};
 
 // Inverse of escape_field() in the DLL: \\ \t \r \n.
 std::string unescape_field(const std::string& in)
@@ -269,6 +282,14 @@ public:
         m_cdp.set_port(m_default_cdp_port);
     }
 
+    // Launcher mode: quit once the started command has ended and no DLL is connected.
+    void watch_child(pid_t pid, int pidfd)
+    {
+        m_child = pid;
+        m_child_fd = pidfd;
+        m_give_up_at = Clock::now() + kNoClientGrace;
+    }
+
     void run()
     {
         while (!m_quit) {
@@ -279,6 +300,7 @@ public:
             fds.push_back({bus.fd, bus.events, 0});
             fds.push_back({bus.eventFd, POLLIN, 0});
             fds.push_back({m_cdp.fd(), POLLIN, 0}); // fd -1 is ignored by poll()
+            fds.push_back({m_child_fd, POLLIN, 0});
             const size_t first_client = fds.size();
             for (const Client& c : m_clients)
                 fds.push_back({c.fd, static_cast<short>(POLLIN | (c.out.empty() ? 0 : POLLOUT)), 0});
@@ -288,6 +310,11 @@ public:
                 auto left = std::chrono::ceil<std::chrono::milliseconds>(*m_retry_at - Clock::now()).count();
                 int retry_ms = static_cast<int>(std::max<int64_t>(left, 0));
                 timeout = timeout < 0 ? retry_ms : std::min(timeout, retry_ms);
+            }
+            if (m_child_done && m_smtc_fd < 0) {
+                auto left = std::chrono::ceil<std::chrono::milliseconds>(m_give_up_at - Clock::now()).count();
+                int give_up_ms = static_cast<int>(std::max<int64_t>(left, 0));
+                timeout = timeout < 0 ? give_up_ms : std::min(timeout, give_up_ms);
             }
 
             if (poll(fds.data(), fds.size(), timeout) < 0) {
@@ -312,6 +339,9 @@ public:
                 m_retry_at.reset();
                 start_read();
             }
+            if (fds[5].fd >= 0 && (fds[5].revents & POLLIN))
+                reap_child();
+            check_launcher_done();
 
             // Walk clients back to front so closing one does not shift the others.
             for (size_t i = m_clients.size(); i-- > 0;) {
@@ -407,6 +437,38 @@ private:
         }
     }
 
+    // ---- launcher mode ----------------------------------------------------------
+
+    void reap_child()
+    {
+        int status = 0;
+        if (waitpid(m_child, &status, WNOHANG) != m_child)
+            return;
+        if (WIFEXITED(status))
+            log("command exited with %d", WEXITSTATUS(status));
+        else
+            log("command ended by signal %d", WTERMSIG(status));
+        close(m_child_fd);
+        m_child_fd = -1;
+        m_child_done = true;
+    }
+
+    // The command may return before the app has ended (or the app may outlive a
+    // wrapper), so both have to be gone: the command, and the DLL's connection.
+    // A DLL that never connected is given kNoClientGrace after start.
+    void check_launcher_done()
+    {
+        if (!m_child_done || m_smtc_fd >= 0)
+            return;
+        if (m_smtc_seen) {
+            log("app has ended, exiting");
+            m_quit = true;
+        } else if (Clock::now() >= m_give_up_at) {
+            log("no connection from the app's DLL, exiting");
+            m_quit = true;
+        }
+    }
+
     // ---- protocol -----------------------------------------------------------
 
     void handle_line(Client& c, const std::string& line)
@@ -421,6 +483,7 @@ private:
             if (c.kind == "smtc") {
                 // A second app instance takes over; buttons go to the newest one.
                 m_smtc_fd = c.fd;
+                m_smtc_seen = true;
                 acquire_name();
             }
             return;
@@ -626,7 +689,12 @@ private:
     CdpClient m_cdp;
     std::vector<Client> m_clients;
     int m_smtc_fd = -1;
+    bool m_smtc_seen = false; // a DLL has connected at least once
     bool m_has_name = false;
+    pid_t m_child = -1;
+    int m_child_fd = -1;     // pidfd of the launched command, -1 when none
+    bool m_child_done = false;
+    Clock::time_point m_give_up_at{};
     bool m_quit = false;
 
     std::optional<Metadata> m_smtc_pending; // SMTC update not yet published
@@ -666,10 +734,62 @@ int open_listener(unsigned short port)
     return fd;
 }
 
+// A port the kernel considers free right now. Another program could take it
+// before the app binds it; then CDP stays unreachable and SMTC data is used.
+unsigned short free_local_port()
+{
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return 0;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof addr;
+    unsigned short port = 0;
+    if (bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == 0 &&
+        getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0)
+        port = ntohs(addr.sin_port);
+    close(fd);
+    return port;
+}
+
+// Starts argv with the signal mask reset (the daemon blocks SIGINT/SIGTERM for
+// its signalfd, and a child would inherit that). Returns the pid or -1.
+pid_t spawn_command(std::vector<std::string> args)
+{
+    std::vector<char*> argv;
+    for (std::string& a : args)
+        argv.push_back(a.data());
+    argv.push_back(nullptr);
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    sigset_t none;
+    sigemptyset(&none);
+    posix_spawnattr_setsigmask(&attr, &none);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK);
+    pid_t pid = -1;
+    int err = posix_spawnp(&pid, argv[0], nullptr, &attr, argv.data(), environ);
+    posix_spawnattr_destroy(&attr);
+    if (err != 0) {
+        log("cannot start %s: %s", argv[0], std::strerror(err));
+        return -1;
+    }
+    return pid;
+}
+
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+    // "-- <command...>": launcher mode, see the comment at the top.
+    std::vector<std::string> command;
+    if (argc >= 3 && std::strcmp(argv[1], "--") == 0) {
+        command.assign(argv + 2, argv + argc);
+    } else if (argc > 1) {
+        std::fprintf(stderr, "usage: %s [-- command [args...]]\n", argv[0]);
+        return 2;
+    }
+
     // SIGINT/SIGTERM through the poll loop, so the bus name is released cleanly.
     sigset_t signals;
     sigemptyset(&signals);
@@ -683,15 +803,45 @@ int main()
     // is only a fallback for an app started without the DLL knowing the port.
     const unsigned short cdp_port = port_from_env("MEDIA_PIPE_CDP_PORT", 0);
     int listen_fd = open_listener(port);
+    if (listen_fd < 0 && errno == EADDRINUSE && !command.empty()) {
+        // Another instance owns the app; just pass the start on.
+        log("already running, starting the command without a daemon");
+        sigprocmask(SIG_UNBLOCK, &signals, nullptr);
+        std::vector<char*> args;
+        for (std::string& a : command)
+            args.push_back(a.data());
+        args.push_back(nullptr);
+        execvp(args[0], args.data());
+        log("cannot start %s: %s", args[0], std::strerror(errno));
+        return 1;
+    }
     if (listen_fd < 0) {
         log("cannot listen on 127.0.0.1:%u: %s", port, std::strerror(errno));
         return 1;
     }
     log("listening on 127.0.0.1:%u", port);
 
+    pid_t child = -1;
+    int child_fd = -1;
+    if (!command.empty()) {
+        if (unsigned short devtools = free_local_port())
+            command.push_back("--remote-debugging-port=" + std::to_string(devtools));
+        child = spawn_command(command);
+        if (child < 0)
+            return 1;
+        child_fd = static_cast<int>(syscall(SYS_pidfd_open, child, 0));
+        if (child_fd < 0) {
+            log("pidfd_open: %s", std::strerror(errno));
+            return 1;
+        }
+        log("started %s (pid %d)", command.front().c_str(), child);
+    }
+
     try {
         auto bus = sdbus::createSessionBusConnection();
         Daemon daemon(*bus, listen_fd, signal_fd, cdp_port);
+        if (child > 0)
+            daemon.watch_child(child, child_fd);
         daemon.run();
     } catch (const sdbus::Error& e) {
         log("%s: %s", e.getName().c_str(), e.getMessage().c_str());
